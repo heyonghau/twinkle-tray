@@ -47,3 +47,71 @@ test("retry after a null handle also acquires a fresh handle", async () => {
     assert.equal(result["1"].highLevelSupported.brightness, true)
     assert.equal(scanner.calls(), 2)
 })
+
+const mainSource = fs.readFileSync(require.resolve("../src/electron.js"), "utf8")
+const refreshGate = mainSource.slice(mainSource.indexOf("async function refreshMonitors("),
+    mainSource.indexOf("  lastRefreshMonitors = Date.now()")) + "return 'started'\n}"
+
+test("a display recovery refresh survives slider pause and still queues behind active work", async () => {
+    const context = vm.createContext({
+        isWindowsUserIdle: false, monitorsThreadReady: true, pausedMonitorUpdates: true,
+        activeCapabilitiesEnrichmentPromise: false, queuedRefreshPromise: false,
+        isRefreshing: false, monitors: "unchanged", console: { log() {} },
+        queueRefreshAfterEnrichment: async () => "queued"
+    })
+    vm.runInContext(refreshGate, context)
+    assert.equal(await context.refreshMonitors(false), "unchanged")
+    assert.equal(await context.refreshMonitors(true), "started")
+    context.isRefreshing = true
+    assert.equal(await context.refreshMonitors(true), "queued")
+    context.isWindowsUserIdle = true
+    assert.equal(await context.refreshMonitors(true), "unchanged")
+    context.isWindowsUserIdle = false
+    context.monitorsThreadReady = false
+    assert.equal(await context.refreshMonitors(true), "unchanged")
+})
+
+function createWriteContext() {
+    let time = 0
+    let refreshes = 0
+    const context = vm.createContext({
+        Date: { now: () => time }, settings: { disableHighLevel: false },
+        console: { log() {} }, classifyDDCError: e => e.message,
+        withDDCSentinel: (stage, monitor, operation) => operation(),
+        getDDCBlockedKeys: () => ["blocked"],
+        ddcci: { _refresh: (method, reuse, highLevel, blocked) => {
+            assert.equal(reuse, false)
+            assert.deepEqual(Array.from(blocked), ["blocked"])
+            refreshes++
+        } }
+    })
+    vm.runInContext(source.slice(source.indexOf("const DDC_WRITE_RECOVERY_INTERVAL_MS"),
+        source.indexOf("async function setVCP(")), context)
+    return { write: context.writeDDCWithRecovery, refreshes: () => refreshes, advance: () => { time += 2000 } }
+}
+
+test("revoked monitor writes recover once and repeated failures are bounded", () => {
+    const worker = createWriteContext()
+    const error = Object.assign(new Error("Revoked handle"), { win32Code: 0xC026258D })
+    let attempts = 0
+    const result = worker.write("test", () => {
+        if (++attempts === 1) throw error
+        return "written"
+    })
+    assert.equal(result, "written")
+    assert.equal(worker.refreshes(), 1)
+    assert.throws(() => worker.write("test", () => { throw error }), e => e === error)
+    assert.equal(worker.refreshes(), 1)
+    worker.advance()
+    attempts = 0
+    assert.throws(() => worker.write("test", () => { attempts++; throw error }), e => e === error)
+    assert.equal(attempts, 2)
+    assert.equal(worker.refreshes(), 2)
+})
+
+test("unsupported controls do not trigger recovery", () => {
+    const worker = createWriteContext()
+    const error = Object.assign(new Error("Unsupported"), { win32Code: 0xC0262584 })
+    assert.throws(() => worker.write("test", () => { throw error }), e => e === error)
+    assert.equal(worker.refreshes(), 0)
+})

@@ -3063,7 +3063,9 @@ async function refreshMonitors(fullRefresh = false, bypassRateLimit = false, byp
     return monitors
   }
 
-  if (!monitorsThreadReady || pausedMonitorUpdates) {
+  // Hardware recovery must not be dropped because the user moved a slider.
+  // Full refreshes already serialize with active worker operations below.
+  if (!monitorsThreadReady || (pausedMonitorUpdates && !fullRefresh)) {
     console.log("Sorry, no updates right now!")
     return monitors
   }

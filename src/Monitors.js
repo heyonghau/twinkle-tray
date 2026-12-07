@@ -211,7 +211,7 @@ async function handleMonitorMessage(data) {
                 failed: !results
             })
         } else if (data.type === "brightness") {
-            setBrightness(data.brightness, data.id)
+            await setBrightness(data.brightness, data.id)
         }  else if (data.type === "sdr") {
             setSDRBrightness(data.brightness, data.id)
         } else if (data.type === "gamma") {
@@ -266,7 +266,7 @@ async function handleMonitorMessage(data) {
         } else if (data.type === "localization") {
             localization = data.localization
         } else if (data.type === "vcp") {
-            setVCP(data.monitor, data.code, data.value)
+            await setVCP(data.monitor, data.code, data.value)
         } else if (data.type === "flushvcp") {
             vcpCache = {}
             monitorReports = {}
@@ -1767,7 +1767,7 @@ function setSDRBrightness(brightness, id) {
     }
 }
 
-function setBrightness(brightness, id) {
+async function setBrightness(brightness, id) {
     try {
         if (id) {
             let monitor = Object.values(monitors).find(mon => mon.id?.indexOf(id) >= 0)
@@ -1782,9 +1782,9 @@ function setBrightness(brightness, id) {
                         return false
                     }
                 } else if(!settings.disableHighLevel && monitor.highLevelSupported?.brightness && !hasCustomBrightnessVCP) {
-                    setHighLevelBrightness(monitor.hwid.join("#"), brightness)
+                    if (await setHighLevelBrightness(monitor.hwid.join("#"), brightness) === false) return false
                 } else {
-                    setVCP(monitor.hwid.join("#"), monitor.brightnessType, brightness)
+                    if (await setVCP(monitor.hwid.join("#"), monitor.brightnessType, brightness) === false) return false
                 }
                 // Update tracked brightness values
                 const brightnessRaw = monitor.type === "software"
@@ -1913,12 +1913,32 @@ function getMonitorInputs(monitor, currentInput) {
     return ddcci.getMonitorInputs(monitor, currentInput)
 }
 
+const DDC_WRITE_RECOVERY_INTERVAL_MS = 2000
+let lastDDCWriteRecovery = -Infinity
+function writeDDCWithRecovery(monitor, operation) {
+    try {
+        return operation()
+    } catch (error) {
+        const code = error?.win32Code >>> 0
+        // Native DDC calls already retry transient errors. Recover revoked
+        // handles or a still-broken channel once, without looping while off.
+        if (![0xC0262582, 0xC0262583, 0xC0262589, 0xC026258C, 0xC026258D].includes(code)
+            || Date.now() - lastDDCWriteRecovery < DDC_WRITE_RECOVERY_INTERVAL_MS) throw error
+        lastDDCWriteRecovery = Date.now()
+        console.log(`Recovering DDC write for ${monitor}: ${classifyDDCError(error)}`)
+        withDDCSentinel("refresh", false, () => ddcci._refresh(
+            "fast", false, !settings.disableHighLevel, getDDCBlockedKeys()
+        ))
+        return operation()
+    }
+}
+
 async function setVCP(monitor, code, value) {
     if(isDDCBlocked(monitor)) return false;
     if(busyLevel > 0) while(busyLevel > 0) { await wait(100) } // Wait until no longer busy
     try {
         const vcpString = vcpStr(code)
-        let result = ddcci._setVCP(monitor, code, (value * 1))
+        let result = writeDDCWithRecovery(monitor, () => ddcci._setVCP(monitor, code, (value * 1)))
         if (vcpCache[monitor]?.["vcp_" + vcpString]) {
             vcpCache[monitor]["vcp_" + vcpString][0] = (value * 1)
         }
@@ -1951,7 +1971,7 @@ async function setHighLevelBrightness(monitor, value) {
     if(isDDCBlocked(monitor)) return false;
     if(busyLevel > 0) while(busyLevel > 0) { await wait(100) } // Wait until no longer busy
     try {
-        let result = ddcci._setHighLevelBrightness(monitor, value)
+        let result = writeDDCWithRecovery(monitor, () => ddcci._setHighLevelBrightness(monitor, value))
         return result
     } catch (e) {
         console.log(e)

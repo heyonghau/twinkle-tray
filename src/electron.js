@@ -915,7 +915,7 @@ const defaultSettings = {
   icon: "icon",
   updateInterval: 500,
   openAtLogin: true,
-  brightnessAtStartup: true,
+  brightnessAtStartup: false,
   killWhenIdle: false,
   remaps: {},
   hotkeys: [],
@@ -3152,6 +3152,9 @@ async function refreshMonitors(fullRefresh = false, bypassRateLimit = false, byp
 
     console.log("\x1b[34m---------------------------------------------- \x1b[0m")
     if (!failed && canEnrichCapabilities) {
+      // The Fast inventory is usable for brightness. Optional feature probing
+      // still owns the worker, but must not leave the whole panel disabled.
+      if (!waitForFeatureEnrichment) setIsRefreshing(true, false)
       const enrichmentPromise = queueCapabilitiesEnrichment(generation)
       // The capabilities scan turns isRefreshing off when it ends
       handedToEnrichment = true
@@ -4713,27 +4716,32 @@ app.on("ready", async () => {
       }
     })
 
-    isRefreshing = false
-    await refreshMonitors(true, true, false, hasEnabledLinkedFeatures())
-
-    if (settings.brightnessAtStartup) setKnownBrightness();
+    await initializeMonitorBrightness()
     if (settings.checkTimeAtStartup) {
       lastTimeEvent = false;
       setTimeout(() => handleBackgroundUpdate(true), 3500)
     }
     restartBackgroundUpdate()
   
-    // Set startup grace period to prevent delayed handlers from overwriting current brightness
-    isStartupGracePeriod = true
-    setTimeout(() => {
-      isStartupGracePeriod = false
-      console.log("Startup grace period ended")
-    }, 30000) // 30 seconds grace period
-  
     setTimeout(addEventListeners, 5000)
   })
 
 })
+
+async function initializeMonitorBrightness() {
+  // Delayed display events must preserve the readings from the first scan.
+  isStartupGracePeriod = true
+  isRefreshing = false
+  const readStartedAt = Date.now()
+  await refreshMonitors(true, true, false, hasEnabledLinkedFeatures())
+  // A user write made during detection takes precedence over a saved profile.
+  const writtenDuringStartup = [...monitorControlWrites.values()].some(time => time >= readStartedAt)
+  if (settings.brightnessAtStartup && !hasRecentlyInteracted && !writtenDuringStartup) setKnownBrightness()
+  setTimeout(() => {
+    isStartupGracePeriod = false
+    console.log("Startup grace period ended")
+  }, 30000)
+}
 
 app.on("window-all-closed", () => {
   //app.quit();
@@ -5515,15 +5523,9 @@ function handleMonitorChange(t, e, d) {
     // Reset all known displays
     await refreshMonitors(true, false, false, hasEnabledLinkedFeatures())
 
-    // During startup grace period, use current monitor brightness instead of saved profile
-    // This prevents overwriting brightness that was manually set before shutdown
-    if (!settings.disableAutoApply) {
-      if (isStartupGracePeriod) {
-        setKnownBrightness(true); // useCurrentMonitors = true to preserve current brightness
-      } else {
-        setKnownBrightness();
-      }
-    }
+    // Startup display events only refresh readings. Writing them back can
+    // apply a fallback value after a failed hardware read.
+    if (!settings.disableAutoApply && !isStartupGracePeriod) setKnownBrightness();
     handleBackgroundUpdate(true) // Apply Time Of Day Adjustments
 
     // If displays not shown, refresh mainWindow
@@ -5655,15 +5657,7 @@ function handleMetricsChange(type) {
     // Do a quick check to ensure handles are all good
     await refreshMonitors(true, false, false, hasEnabledLinkedFeatures())
 
-    // During startup grace period, use current monitor brightness instead of saved profile
-    // This prevents overwriting brightness that was manually set before shutdown
-    if (!settings.disableAutoApply && !hasRecentlyInteracted) {
-      if (isStartupGracePeriod) {
-        setKnownBrightness(true); // useCurrentMonitors = true to preserve current brightness
-      } else {
-        setKnownBrightness();
-      }
-    }
+    if (!settings.disableAutoApply && !hasRecentlyInteracted && !isStartupGracePeriod) setKnownBrightness();
     handleBackgroundUpdate(true) // Apply Time Of Day Adjustments
 
     handleChangeTimeout1 = false

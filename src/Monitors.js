@@ -1432,9 +1432,11 @@ getFeaturesDDC = (ddcciMethod = "accurate", coreOnly = false) => {
             getDDCCI()
             await wait(10)
 
+            // A full inventory (including capability enrichment) must acquire fresh handles.
+            // Handles from before a monitor power cycle can remain stale after validation.
             // Sometimes the handles returned are NULL, so we should try again.
             let tmpDdcciMonitors = withDDCSentinel("refresh", false, () =>
-                ddcci.getAllMonitors(ddcciMethod, true, !settings.disableHighLevel, getDDCBlockedKeys())
+                ddcci.getAllMonitors(ddcciMethod, false, !settings.disableHighLevel, getDDCBlockedKeys())
             )
             if(tmpDdcciMonitors) {
                 let doRetry = false
@@ -1448,7 +1450,7 @@ getFeaturesDDC = (ddcciMethod = "accurate", coreOnly = false) => {
                     console.log(`DDC/CI results contain a null handle (${doRetry?.deviceKey}). Trying again.`)
                     await wait(200)
                     tmpDdcciMonitors = withDDCSentinel("refresh", false, () =>
-                        ddcci.getAllMonitors(ddcciMethod, true, !settings.disableHighLevel, getDDCBlockedKeys())
+                        ddcci.getAllMonitors(ddcciMethod, false, !settings.disableHighLevel, getDDCBlockedKeys())
                     )
                     for(const monitor of tmpDdcciMonitors) {
                         if(monitor.handleIsValid === false) {

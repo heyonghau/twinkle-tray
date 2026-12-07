@@ -211,7 +211,7 @@ async function handleMonitorMessage(data) {
                 failed: !results
             })
         } else if (data.type === "brightness") {
-            await setBrightness(data.brightness, data.id)
+            await setBrightness(data.brightness, data.id, data.verify)
         }  else if (data.type === "sdr") {
             setSDRBrightness(data.brightness, data.id)
         } else if (data.type === "gamma") {
@@ -883,7 +883,7 @@ getAllMonitors = async (ddcciMethod = "default", coreOnly = false) => {
                 min: 0,
                 max: 100,
                 brightnessType: brightnessType,
-                brightnessValues: (features[brightnessType] ? features[brightnessType] : [50, 100])
+                brightnessValues: false
             }
 
             let brightness;
@@ -898,8 +898,17 @@ getAllMonitors = async (ddcciMethod = "default", coreOnly = false) => {
                 if(settings.debugForceBrightnessMax) brightness[1] = settings.debugForceBrightnessMax
             }
 
+            const previous = Object.values(monitors || {}).find(display => display.id === id)
+            ddcciInfo.brightnessValues = selectDDCBrightnessReading({
+                reading: brightness,
+                previous: previous && [previous.brightnessRaw, previous.brightnessMax],
+                feature: features[vcpStr(brightnessType)]
+            })
+            if (!ddcciInfo.brightnessValues) {
+                console.log(`No valid brightness reading for ${id}; keeping the display unavailable until a successful scan.`)
+                continue
+            }
             if(brightness) {
-                ddcciInfo.brightnessValues = brightness
                 features[vcpStr(brightnessType)] = brightness
             }       
 
@@ -1767,13 +1776,22 @@ function setSDRBrightness(brightness, id) {
     }
 }
 
-async function setBrightness(brightness, id) {
+function selectDDCBrightnessReading({ reading, previous, feature }) {
+    // A failed optional scan must never turn a placeholder into a reading.
+    const valid = value => Array.isArray(value) && Number.isFinite(value[0])
+        && Number.isFinite(value[1]) && value[1] > 0 && value[0] >= 0 && value[0] <= value[1]
+    const result = [reading, previous, feature].find(valid)
+    return result ? [result[0], result[1]] : false
+}
+
+async function setBrightness(brightness, id, verify = false) {
     try {
         if (id) {
             let monitor = Object.values(monitors).find(mon => mon.id?.indexOf(id) >= 0)
             if(monitor) {
                 // Check if user has set a custom brightness VCP code for this monitor
                 const hasCustomBrightnessVCP = monitor.hwid && ddcBrightnessVCPs[monitor.hwid[1]]
+                if (monitor.type === "ddcci") console.log(`Brightness write ${monitor.id}: requested raw=${brightness}, verify=${verify === true}`)
                 if (monitor.type == "studio-display") {
                     setStudioDisplayBrightness(monitor.serial, brightness)
                 } else if (monitor.type === "software") {
@@ -1785,6 +1803,25 @@ async function setBrightness(brightness, id) {
                     if (await setHighLevelBrightness(monitor.hwid.join("#"), brightness) === false) return false
                 } else {
                     if (await setVCP(monitor.hwid.join("#"), monitor.brightnessType, brightness) === false) return false
+                }
+                if (monitor.type === "ddcci" && verify) {
+                    const path = monitor.hwid.join("#")
+                    for (let attempt = 0; attempt < 2; attempt++) {
+                        await wait(100)
+                        const actual = await checkVCP(path, monitor.brightnessType, true, false)
+                        console.log(`Brightness verification ${monitor.id}: requested=${Math.trunc(brightness)}, actual=${actual ? actual[0] : "unreadable"}, attempt=${attempt + 1}`)
+                        if (actual && Math.abs(actual[0] - Math.trunc(brightness)) <= 1) break
+                        if (attempt === 1) return false
+                        // Some drivers report a successful write through an obsolete
+                        // channel. Refresh once when readback cannot confirm it.
+                        withDDCSentinel("refresh", false, () => ddcci._refresh(
+                            "fast", false, !settings.disableHighLevel, getDDCBlockedKeys()
+                        ))
+                        const result = !settings.disableHighLevel && monitor.highLevelSupported?.brightness && !hasCustomBrightnessVCP
+                            ? await setHighLevelBrightness(path, brightness)
+                            : await setVCP(path, monitor.brightnessType, brightness)
+                        if (result === false) return false
+                    }
                 }
                 // Update tracked brightness values
                 const brightnessRaw = monitor.type === "software"

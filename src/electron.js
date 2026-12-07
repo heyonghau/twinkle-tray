@@ -267,6 +267,8 @@ let monitorsThread = {
     if (monitorCommandsThatMutateWorkerState.has(data.type) && monitorWorkerHasExclusiveWork()) {
       return new Promise((resolve, reject) => {
         const command = { data, resolve, reject, generation: monitorRefreshGeneration }
+        // Writes held during scanning need a hardware readback once released.
+        if (data.type === "brightness") command.data = { ...data, verify: true }
         // Only the newest held value for a monitor control matters. Replace an
         // older one in place, and resolve it so nothing waits on it forever.
         const target = queuedCommandTarget(data)
